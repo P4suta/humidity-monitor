@@ -152,12 +152,43 @@ fn disabling_delivery_preserves_the_outbox_and_only_records_new_measurements() -
     drop(store);
     let mut recording = open()?.with_notifications(false);
     recording.record(601, reading(45))?;
-    assert!(!recording.state()?.lost);
+    assert_eq!(recording.state()?.lost_since, None);
     assert_eq!(recording.latest()?.unwrap().received, 601);
     drop(recording);
     let mut resumed = open()?;
     assert_eq!(resumed.pending()?, Some(original));
     resumed.acknowledge(original.0)?;
     assert_eq!(resumed.pending()?, None);
+    Ok(())
+}
+
+#[test]
+fn a_reading_from_before_a_loss_never_ends_it_after_a_restart() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("meter.redb");
+    let open = || Store::open(&path, MAC.parse().unwrap(), 0, POLICY, 365);
+    let events = |store: &mut Store| -> anyhow::Result<Vec<(Event, i64)>> {
+        let mut events = Vec::new();
+        while let Some((id, event, at)) = store.pending()? {
+            store.acknowledge(id)?;
+            events.push((event, at));
+        }
+        Ok(events)
+    };
+    let mut store = open()?;
+    store.record(100, reading(40))?;
+    store.tick(800)?;
+    assert_eq!(events(&mut store)?, [(Event::Lost, 800)]);
+    drop(store);
+    let mut store = open()?;
+    store.record(650, reading(41))?;
+    store.record(800, reading(42))?;
+    store.tick(1400)?;
+    assert_eq!(events(&mut store)?, []);
+    assert_eq!(store.state()?.lost_since, Some(800));
+    assert_eq!(store.latest()?.unwrap().received, 800);
+    assert_eq!(store.history(0, 801, 10)?.len(), 3);
+    store.record(1401, reading(43))?;
+    assert_eq!(events(&mut store)?, [(Event::Received, 1401)]);
     Ok(())
 }

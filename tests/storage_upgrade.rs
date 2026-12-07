@@ -89,13 +89,25 @@ fn upgrades_an_idle_meter_and_preserves_an_active_loss() -> Result<()> {
     let path = dir.path().join("standby.sqlite");
     let source = legacy(&path)?;
     source.execute_batch("DELETE FROM samples; DELETE FROM outbox; UPDATE monitor SET received=NULL,temperature=NULL,humidity=NULL,battery=NULL,pending_since=NULL,high=0,lost=1;")?;
-    let store = open(&path)?;
+    let mut store = open(&path)?;
     assert!(store.latest()?.is_none());
     assert!(store.history(0, i64::MAX, 1)?.is_empty());
     let state = store.state()?;
-    assert!(state.lost);
+    assert_eq!(state.lost_since, Some(600));
     assert!(!state.high);
     assert_eq!(state.received, None);
+    // The import lacks the time of the loss, so only a reading after the loss threshold ends it.
+    let reading = switchbot_meter::Reading::decode(
+        ADDRESS.parse().unwrap(),
+        ADDRESS.parse().unwrap(),
+        &[b'w', 0, 99],
+        &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0, 0, 2, 0x96, 40, 0],
+    )
+    .unwrap();
+    store.record(600, reading)?;
+    assert_eq!(store.state()?.lost_since, Some(600));
+    store.record(601, reading)?;
+    assert_eq!(store.state()?.lost_since, None);
     Ok(())
 }
 

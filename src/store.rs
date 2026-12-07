@@ -95,9 +95,12 @@ impl Store {
     fn stage(&self, tx: &WriteTransaction, now: i64, reading: Option<Reading>) -> Result<Commit> {
         let mut states = tx.open_table(STATE)?;
         let mut latest = tx.open_table(LATEST)?;
+        let mut losses = tx.open_table(LOST_SINCE)?;
+        let declared = losses.get(())?.map(|v| v.value());
         let mut checkpoint = Checkpoint::load(
             states.get(())?.map(|v| v.value()),
             latest.get(())?.map(|v| v.value()),
+            declared,
             self.policy,
         )?;
         if now
@@ -122,9 +125,16 @@ impl Store {
                 outbox.insert(checkpoint.sequence, (event_number(event), now))?;
             }
         }
-        let state_changed = previous != checkpoint.fields();
+        let mut state_changed = previous != checkpoint.fields();
         if state_changed {
             states.insert((), checkpoint.fields())?;
+        }
+        if checkpoint.state.lost_since != declared {
+            match checkpoint.state.lost_since {
+                Some(since) => losses.insert((), since)?,
+                None => losses.remove(())?,
+            };
+            state_changed = true;
         }
         let mut samples = tx.open_table(SAMPLES)?;
         let mut sampled = false;
@@ -198,7 +208,12 @@ impl Snapshot {
     pub(crate) fn state(&self) -> Result<AlertState> {
         let raw = self.tx.open_table(STATE)?.get(())?.map(|v| v.value());
         let latest = self.tx.open_table(LATEST)?.get(())?.map(|v| v.value());
-        Ok(Checkpoint::load(raw, latest, self.policy)?.state)
+        let declared = match self.tx.open_table(LOST_SINCE) {
+            Ok(table) => table.get(())?.map(|v| v.value()),
+            Err(redb::TableError::TableDoesNotExist(_)) => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Checkpoint::load(raw, latest, declared, self.policy)?.state)
     }
 
     pub(crate) fn latest(&self) -> Result<Option<Sample>> {

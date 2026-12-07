@@ -3,6 +3,7 @@ use humidity_monitor::bluez::{self, Timing};
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader},
+    num::NonZeroUsize,
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -11,7 +12,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use switchbot_meter::{Address, Reading};
+use switchbot_meter::{Address, AlertState, Event, Policy, Reading};
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant, connection::Builder};
 
 const PATH: &str = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
@@ -20,6 +21,7 @@ const TIMING: Timing = Timing {
     reconnect: Duration::from_millis(100),
 };
 const FLOOD: usize = 1000;
+const BACKLOG: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 fn target() -> Address {
     "AA:BB:CC:DD:EE:FF".parse().unwrap()
@@ -182,7 +184,7 @@ async fn until(condition: impl Fn() -> bool, unmet: impl FnOnce() -> String) -> 
 struct StalledStore {
     stalled: Arc<AtomicBool>,
     release: mpsc::Sender<()>,
-    recorded: tokio::sync::mpsc::UnboundedReceiver<u8>,
+    recorded: tokio::sync::mpsc::UnboundedReceiver<(i64, u8)>,
 }
 
 impl StalledStore {
@@ -194,12 +196,12 @@ impl StalledStore {
         let (release, released) = mpsc::channel();
         let (sender, recorded) = tokio::sync::mpsc::unbounded_channel();
         let mut stall = Some((stalled.clone(), released));
-        let record = move |_, reading: Reading| {
+        let record = move |now, reading: Reading| {
             if let Some((stalled, released)) = stall.take() {
                 stalled.store(true, SeqCst);
                 released.recv()?;
             }
-            Ok(sender.send(reading.humidity())?)
+            Ok(sender.send((now, reading.humidity()))?)
         };
         let store = Self {
             stalled,
@@ -223,12 +225,36 @@ impl StalledStore {
         .await
     }
 
-    async fn next(&mut self) -> Result<u8> {
+    async fn next_stamped(&mut self) -> Result<(i64, u8)> {
         tokio::time::timeout(Duration::from_secs(5), self.recorded.recv())
             .await
             .context("no reading reached the store within five seconds")?
             .context("the collector dropped the store")
     }
+
+    async fn next(&mut self) -> Result<u8> {
+        Ok(self.next_stamped().await?.1)
+    }
+}
+
+/// Waits until BlueZ answers two more health checks, which the scan only asks for while it keeps polling signals.
+async fn drained(bluez: &BlueZ, after: &str) -> Result<()> {
+    let checks = bluez.checks();
+    until(
+        || bluez.checks() >= checks + 2,
+        || {
+            format!(
+                "health checks stopped {after}: {} answered",
+                bluez.checks() - checks
+            )
+        },
+    )
+    .await?;
+    ensure!(
+        bluez.starts() == 1,
+        "the scan reconnected instead of draining {after}"
+    );
+    Ok(())
 }
 
 /// Runs the collector as the receiver's `main` does, on the thread that drives a one-worker runtime, so a blocked collector can't stall the test's runtime.
@@ -240,7 +266,9 @@ struct Collector {
 impl Collector {
     fn start(
         bluez: &BlueZ,
+        backlog: NonZeroUsize,
         record: impl FnMut(i64, Reading) -> Result<()> + Send + 'static,
+        dropped: impl FnMut(usize) + Send + 'static,
     ) -> Self {
         let connect = bluez.connect();
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -251,7 +279,7 @@ impl Collector {
                 .build()?;
             runtime.block_on(async {
                 tokio::select! {
-                    result = bluez::collect(connect, "hci0", target(), TIMING, record) => result,
+                    result = bluez::collect(connect, "hci0", target(), TIMING, backlog, record, dropped) => result,
                     _ = stopped => Ok(()),
                 }
             })
@@ -265,7 +293,15 @@ fn collection_refuses_to_record_on_a_thread_that_runs_the_scan() -> Result<()> {
     let collect = || async {
         tokio::time::timeout(
             Duration::from_secs(5),
-            bluez::collect(Builder::session, "hci0", target(), TIMING, |_, _| Ok(())),
+            bluez::collect(
+                Builder::session,
+                "hci0",
+                target(),
+                TIMING,
+                BACKLOG,
+                |_, _| Ok(()),
+                |_| (),
+            ),
         )
         .await
     };
@@ -369,7 +405,7 @@ async fn isolated_bluez_signals_reach_sqlite_and_incomplete_updates_do_not_refre
 async fn collection_resumes_after_a_store_stall_outlasts_a_health_check() -> Result<()> {
     let bluez = BlueZ::start().await?;
     let (mut store, record) = StalledStore::new();
-    let _collector = Collector::start(&bluez, record);
+    let _collector = Collector::start(&bluez, BACKLOG, record, |_| ());
     store.stall_on(&bluez, 40).await?;
     bluez.flood().await?;
     tokio::time::sleep(TIMING.health * 3).await;
@@ -392,31 +428,87 @@ async fn collection_resumes_after_a_store_stall_outlasts_a_health_check() -> Res
 async fn a_stalled_store_leaves_the_scan_draining_signals() -> Result<()> {
     let bluez = BlueZ::start().await?;
     let (mut store, record) = StalledStore::new();
-    let _collector = Collector::start(&bluez, record);
+    let _collector = Collector::start(&bluez, BACKLOG, record, |_| ());
     store.stall_on(&bluez, 40).await?;
     bluez.flood().await?;
     bluez.reading(50).await?;
     bluez.reading(60).await?;
-    let checks = bluez.checks();
-    // Each reply follows the flood, and an unanswered check would end the scan.
-    until(
-        || bluez.checks() >= checks + 2,
-        || {
-            format!(
-                "health checks stopped while the store stalled: {} after {FLOOD} signals",
-                bluez.checks() - checks
-            )
-        },
-    )
-    .await?;
-    assert_eq!(
-        bluez.starts(),
-        1,
-        "the scan reconnected instead of draining"
-    );
+    drained(&bluez, &format!("after {FLOOD} signals")).await?;
     store.release.send(())?;
-    assert_eq!(store.next().await?, 40);
-    assert_eq!(store.next().await?, 60);
+    for humidity in [40, 50, 60] {
+        assert_eq!(store.next().await?, humidity);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_store_still_confirms_high_humidity_from_every_reading() -> Result<()> {
+    let bluez = BlueZ::start().await?;
+    let (mut store, record) = StalledStore::new();
+    let _collector = Collector::start(&bluez, BACKLOG, record, |_| ());
+    store.stall_on(&bluez, 56).await?;
+    // The next whole second completes a one-second confirmation.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    bluez.reading(57).await?;
+    bluez.reading(40).await?;
+    drained(&bluez, "while the store stalled").await?;
+    store.release.send(())?;
+    let mut recorded = Vec::new();
+    while recorded.last().is_none_or(|&(_, humidity)| humidity != 40) {
+        recorded.push(store.next_stamped().await?);
+    }
+    let mut alerts = AlertState::new(
+        recorded[0].0,
+        Policy {
+            high_above: 55,
+            high_seconds: 1,
+            recovery_seconds: 1,
+            loss_seconds: 600,
+        },
+    );
+    let events: Vec<_> = recorded
+        .iter()
+        .flat_map(|&(at, humidity)| alerts.advance(at, Some(humidity)))
+        .collect();
+    let humidity: Vec<_> = recorded.iter().map(|&(_, humidity)| humidity).collect();
+    assert_eq!((humidity, events), (vec![56, 57, 40], vec![Event::High]));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_queue_drops_the_newest_readings_and_reports_how_many() -> Result<()> {
+    let bluez = BlueZ::start().await?;
+    let (store, mut record) = StalledStore::new();
+    let (log, mut logged) = tokio::sync::mpsc::unbounded_channel();
+    let recorded = log.clone();
+    let _collector = Collector::start(
+        &bluez,
+        NonZeroUsize::new(2).unwrap(),
+        move |now, reading| {
+            record(now, reading)?;
+            Ok(recorded.send(Ok(reading.humidity()))?)
+        },
+        move |count| log.send(Err(count)).unwrap(),
+    );
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(5), logged.recv())
+            .await?
+            .context("the collector stopped")
+    };
+    store.stall_on(&bluez, 40).await?;
+    for humidity in 41..=45 {
+        bluez.reading(humidity).await?;
+    }
+    drained(&bluez, "with a full queue").await?;
+    store.release.send(())?;
+    let mut entries = Vec::new();
+    for _ in 0..4 {
+        entries.push(next().await?);
+    }
+    // The count follows the last queued reading, so it waits until the queue empties.
+    assert_eq!(entries, [Ok(40), Ok(41), Ok(42), Err(3)]);
+    bluez.reading(60).await?;
+    assert_eq!(next().await?, Ok(60));
     Ok(())
 }
 
@@ -443,9 +535,12 @@ async fn an_unanswered_health_check_ends_the_scan_and_the_collector_reconnects()
     bluez.radio.unanswered.store(1, SeqCst);
     let starts = bluez.starts();
     let (sender, mut recorded) = tokio::sync::mpsc::unbounded_channel();
-    let _collector = Collector::start(&bluez, move |_, reading| {
-        Ok(sender.send(reading.humidity())?)
-    });
+    let _collector = Collector::start(
+        &bluez,
+        BACKLOG,
+        move |_, reading| Ok(sender.send(reading.humidity())?),
+        |_| (),
+    );
     until(
         || bluez.starts() == starts + 2,
         || "the collector did not reconnect after an unanswered health check".into(),

@@ -101,7 +101,10 @@ async fn collect(config: &Config, db: &Database) -> Result<()> {
         &config.adapter,
         config.address,
         bluez::Timing::default(),
+        // One reading per second is about three times the fastest rate observed from one meter.
+        usize::try_from(config.policy.loss_seconds)?.try_into()?,
         |now, reading| lock(db)?.record(now, reading),
+        |count| eprintln!("Dropped {count} readings while storage stalled"),
     )
     .await
 }

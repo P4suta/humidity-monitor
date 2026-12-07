@@ -82,7 +82,7 @@ fn restoring_a_closed_database_preserves_history_state_and_notification_ids() ->
     let mut db = open(&restored)?;
     assert_eq!(db.history(0, 130, 8)?, rows);
     assert_eq!(db.latest()?, latest);
-    assert!(db.state()?.lost);
+    assert_eq!(db.state()?.lost_since, Some(725));
     assert_eq!(db.pending()?, Some((43, Event::Lost, 725)));
     db.acknowledge(8)?;
     assert_eq!(db.pending()?, Some((43, Event::Lost, 725)));
@@ -144,7 +144,7 @@ fn exhausting_notification_ids_rolls_back_the_entire_reception() -> Result<()> {
     let mut db = open(&target)?;
     assert_eq!(db.latest()?.unwrap().received, 125);
     assert_eq!(db.history(0, 801, 8)?.len(), 2);
-    assert!(!db.state()?.lost);
+    assert_eq!(db.state()?.lost_since, None);
     for id in 5..=8 {
         db.acknowledge(id)?;
     }

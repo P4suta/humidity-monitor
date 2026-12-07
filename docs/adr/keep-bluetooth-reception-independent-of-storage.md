@@ -7,34 +7,34 @@ date: 2026-12-07
 ## Status
 
 Proposed.
-Once accepted, it replaces the per-reception durability in the [redb decision](store-meter-history-in-redb.md).
+Once accepted, it replaces per-reception durability in the [redb decision](store-meter-history-in-redb.md).
 
 ## Context
 
-Collection stopped during storage stalls until a restart.
-The scan committed each reading durably inside its signal loop.
-A full signal queue stops zbus from reading replies, so the health check waited forever.
+The scan committed each reading durably inside its signal loop, so a storage stall filled the zbus queue and blocked the health check reply forever.
 [zbus `Connection`](https://docs.rs/zbus/6.5.0/zbus/connection/struct.Connection.html)
 
 ## Decision
 
-The scan runs on the single runtime worker and hands the newest reading and its reception time to the main thread, which stores it.
-A health check still unanswered at the next check ends the scan.
-Readings commit durably only with a new minute sample, a notification state change, or expiry.
+The scan runs on the runtime worker and queues stamped readings for the main thread, which stores them in order.
+The queue holds one loss interval at one reading per second, three times the observed rate.
+While full, it drops newer readings and logs their count.
+An unanswered health check ends the scan at the next check.
+Only minute samples, notification state changes, and expiry commit durably.
+A stored loss time keeps earlier readings from ending a loss.
 [redb `Durability`](https://docs.rs/redb/5.0.0/redb/enum.Durability.html)
 
 ## Alternatives
 
-A health check deadline alone would reconnect after each stall and lose its readings.
-Blocking storage threads would exceed the two-thread receiver footprint.
+Keeping only the newest reading can skip a confirmation.
+Blocking threads would exceed the two-thread footprint.
 
 ## Consequences
 
-A crash can roll the last reception back up to a minute, so a loss notice can come early.
-A stall delays confirmation by its length.
-Reconsider if stalls approach the loss threshold.
+A crash can roll the last reception back up to a minute.
+Reconsider if stalls outlast the queue, which then loses readings.
 
 ## Confirmation
 
-Tests stall the store, leave a health check unanswered, and count synchronizations within a minute.
-On the device, collection survives a storage stress run with a lower write rate.
+Tests stall the store, overflow the queue, deliver a late reading in both orders, and count synchronizations.
+On the device, collection survives a storage stress run with fewer writes.

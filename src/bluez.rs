@@ -5,13 +5,18 @@ use futures_util::{
 };
 use std::{
     collections::HashMap,
+    num::NonZeroUsize,
     pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use switchbot_meter::{Address, Reading};
 use tokio::{
     runtime::{Handle, RuntimeFlavor},
-    sync::watch,
+    sync::mpsc::{self, error::TrySendError},
     task::JoinSet,
     time::MissedTickBehavior,
 };
@@ -124,45 +129,59 @@ impl Default for Timing {
     }
 }
 
-/// Scans on a runtime worker until the process stops and records the newest reading on the calling thread, so slow storage writes never delay the signal loop.
+/// Scans on a runtime worker until the process stops and records each reading in arrival order on the calling thread, so slow storage writes never delay the signal loop.
+/// While `backlog` readings wait, it drops newer ones and reports their count through `dropped` once the queue empties.
 pub async fn collect(
     connect: impl Fn() -> zbus::connection::Builder<'static> + Send + Sync + 'static,
     adapter: &str,
     target: Address,
     timing: Timing,
+    backlog: NonZeroUsize,
     mut record: impl FnMut(i64, Reading) -> Result<()>,
+    mut dropped: impl FnMut(usize),
 ) -> Result<()> {
     ensure!(
         Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread
             && tokio::task::try_id().is_none(),
         "collection must record on the thread that drives a multi-thread runtime"
     );
-    let (latest, mut received) = watch::channel(None);
+    let (queue, mut received) = mpsc::channel(backlog.get());
+    let overflow = Arc::new(AtomicUsize::new(0));
     let adapter = adapter.to_owned();
     let mut radio = JoinSet::new();
-    radio.spawn(async move {
-        loop {
-            let result = async {
-                let bus = connect().build().await?;
-                scan(&bus, &adapter, Some(target), timing.health, |_, reading| {
-                    latest.send_replace(Some((crate::unix_now()?, reading)));
-                    Ok(())
-                })
-                .await
+    radio.spawn({
+        let overflow = overflow.clone();
+        async move {
+            loop {
+                let result = async {
+                    let bus = connect().build().await?;
+                    scan(&bus, &adapter, Some(target), timing.health, |_, reading| {
+                        if let Err(TrySendError::Full(_)) =
+                            queue.try_send((crate::unix_now()?, reading))
+                        {
+                            overflow.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(())
+                    })
+                    .await
+                }
+                .await;
+                if let Err(error) = result {
+                    eprintln!("Bluetooth collection interrupted: {error:#}");
+                }
+                tokio::time::sleep(timing.reconnect).await;
             }
-            .await;
-            if let Err(error) = result {
-                eprintln!("Bluetooth collection interrupted: {error:#}");
-            }
-            tokio::time::sleep(timing.reconnect).await;
         }
     });
-    while received.changed().await.is_ok() {
-        let Some((now, reading)) = *received.borrow_and_update() else {
-            continue;
-        };
+    while let Some((now, reading)) = received.recv().await {
         if let Err(error) = record(now, reading) {
             eprintln!("Recording interrupted: {error:#}");
+        }
+        if received.is_empty() {
+            match overflow.swap(0, Ordering::Relaxed) {
+                0 => (),
+                count => dropped(count),
+            }
         }
     }
     radio.join_next().await.transpose()?;
@@ -186,7 +205,7 @@ pub async fn scan(
         .sender(owner.as_str())
         .build()?;
     let mut signals =
-        MessageStream::for_match_rule(rule, connection, std::num::NonZeroUsize::new(256)).await?;
+        MessageStream::for_match_rule(rule, connection, NonZeroUsize::new(256)).await?;
     let path = format!("/org/bluez/{adapter}");
     let proxy = AdapterProxy::builder(connection)
         .destination(owner.as_str())
