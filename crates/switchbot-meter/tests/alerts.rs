@@ -102,9 +102,26 @@ fn a_reading_from_before_a_loss_never_ends_it() {
     assert_eq!(tick_first.advance(800, None), [Event::Lost]);
     assert!(tick_first.advance(650, Some(41)).is_empty());
     assert_eq!(tick_first.received, Some(650));
-    assert!(tick_first.advance(800, Some(42)).is_empty());
-    assert!(tick_first.advance(1400, None).is_empty());
-    assert_eq!(tick_first.advance(1401, Some(43)), [Event::Received]);
+    assert!(tick_first.advance(1250, None).is_empty());
+    assert_eq!(tick_first.advance(1251, Some(43)), [Event::Received]);
+}
+
+#[test]
+fn a_reading_in_the_second_that_declares_a_loss_ends_it() {
+    let start = || {
+        let mut state = AlertState::new(700, policy());
+        assert!(state.advance(800, Some(40)).is_empty());
+        state
+    };
+    let mut tick_first = start();
+    assert_eq!(tick_first.advance(1400, None), [Event::Lost]);
+    assert_eq!(tick_first.advance(1400, Some(41)), [Event::Received]);
+
+    let mut reading_first = start();
+    assert_eq!(
+        reading_first.advance(1400, Some(41)),
+        [Event::Lost, Event::Received]
+    );
 }
 
 #[test]

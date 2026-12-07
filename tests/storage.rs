@@ -182,13 +182,12 @@ fn a_reading_from_before_a_loss_never_ends_it_after_a_restart() -> anyhow::Resul
     drop(store);
     let mut store = open()?;
     store.record(650, reading(41))?;
-    store.record(800, reading(42))?;
-    store.tick(1400)?;
+    store.tick(1250)?;
     assert_eq!(events(&mut store)?, []);
     assert_eq!(store.state()?.lost_since, Some(800));
-    assert_eq!(store.latest()?.unwrap().received, 800);
-    assert_eq!(store.history(0, 801, 10)?.len(), 3);
-    store.record(1401, reading(43))?;
-    assert_eq!(events(&mut store)?, [(Event::Received, 1401)]);
+    assert_eq!(store.latest()?.unwrap().received, 650);
+    assert_eq!(store.history(0, 801, 10)?.len(), 2);
+    store.record(1251, reading(43))?;
+    assert_eq!(events(&mut store)?, [(Event::Received, 1251)]);
     Ok(())
 }

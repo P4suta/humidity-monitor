@@ -57,12 +57,8 @@ impl Checkpoint {
         let (started, pending_since, high, lost, sequence) =
             raw.context("missing receiver state")?;
         let received = latest.map(|r| r.0);
-        // An unrecorded declaration happened no earlier than the loss threshold after the last reception.
-        let declared = || {
-            received
-                .unwrap_or(started)
-                .saturating_add(policy.loss_seconds)
-        };
+        // Without a stored declaration the last reception stands in, since no reading queued before a restart survives it.
+        let declared = lost_since.unwrap_or(received.unwrap_or(started));
         Ok(Self {
             state: AlertState {
                 policy,
@@ -70,7 +66,7 @@ impl Checkpoint {
                 received,
                 pending_since,
                 high,
-                lost_since: lost.then(|| lost_since.unwrap_or_else(declared)),
+                lost_since: lost.then_some(declared),
             },
             sequence,
         })

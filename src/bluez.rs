@@ -183,6 +183,8 @@ pub async fn collect(
                 count => dropped(count),
             }
         }
+        // Timers, delivery and shutdown share this thread, so each write gives them a turn.
+        tokio::task::yield_now().await;
     }
     radio.join_next().await.transpose()?;
     bail!("Bluetooth collection stopped")

@@ -57,7 +57,7 @@ While storage is slow, it keeps receiving and queues up to one reading per secon
 It drops readings beyond that limit and logs how many it dropped.
 After a power loss, the last reception can fall back to the first reading of its minute.
 A full missing minute interrupts confirmation of high humidity or its recovery.
-Recovery from reception loss requires a valid reading received after the receiver declared the loss.
+Recovery from reception loss requires a valid reading from the second the receiver declared the loss or later.
 
 ## Upgrade and restore history
 

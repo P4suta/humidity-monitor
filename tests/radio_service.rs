@@ -512,6 +512,56 @@ async fn a_full_queue_drops_the_newest_readings_and_reports_how_many() -> Result
     Ok(())
 }
 
+/// Shutdown and timers share the collector's thread, so they must run between two queued writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draining_queue_lets_shutdown_run_between_two_records() -> Result<()> {
+    let bluez = BlueZ::start().await?;
+    let (store, mut record) = StalledStore::new();
+    let (log, mut logged) = tokio::sync::mpsc::unbounded_channel();
+    let (shutdown, requested) = tokio::sync::oneshot::channel();
+    let mut shutdown = Some(shutdown);
+    let recorded = log.clone();
+    let record = move |now, reading: Reading| {
+        record(now, reading)?;
+        recorded.send(Some(reading.humidity()))?;
+        if reading.humidity() == 41
+            && let Some(shutdown) = shutdown.take()
+        {
+            let _ = shutdown.send(());
+        }
+        Ok(())
+    };
+    let connect = bluez.connect();
+    std::thread::spawn(move || -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = requested => Ok(log.send(None)?),
+                result = bluez::collect(connect, "hci0", target(), TIMING, BACKLOG, record, |_| ()) => result,
+            }
+        })
+    });
+    store.stall_on(&bluez, 40).await?;
+    for humidity in 41..=45 {
+        bluez.reading(humidity).await?;
+    }
+    drained(&bluez, "while the store stalled").await?;
+    store.release.send(())?;
+    let mut entries = Vec::new();
+    while entries.last() != Some(&None) {
+        let entry = tokio::time::timeout(Duration::from_secs(5), logged.recv())
+            .await?
+            .context("the collector stopped without shutting down")?;
+        entries.push(entry);
+    }
+    assert_eq!(entries, [Some(40), Some(41), None]);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unanswered_health_check_ends_the_scan_and_the_collector_reconnects() -> Result<()> {
     let bluez = BlueZ::start().await?;

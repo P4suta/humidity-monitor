@@ -21,7 +21,7 @@ pub struct AlertState {
     pub received: Option<i64>,
     pub pending_since: Option<i64>,
     pub high: bool,
-    /// When the loss was declared, so a reading received before then never ends it.
+    /// When the loss was declared, so a reading received earlier never ends it.
     pub lost_since: Option<i64>,
 }
 
@@ -46,14 +46,14 @@ impl AlertState {
         if now / 60 - previous / 60 > 1 {
             self.pending_since = None;
         }
-        let declared = self.lost_since.is_none() && now - previous >= self.policy.loss_seconds;
-        if declared {
+        if self.lost_since.is_none() && now - previous >= self.policy.loss_seconds {
             self.lost_since = Some(now);
             events.push(Event::Lost);
         }
         if let Some(value) = humidity {
             self.received = Some(now);
-            if self.lost_since.is_some_and(|since| declared || since < now) {
+            // Readings carry whole seconds, so one from the second of the declaration shows the meter alive.
+            if self.lost_since.is_some_and(|since| since <= now) {
                 self.lost_since = None;
                 events.push(Event::Received);
             }

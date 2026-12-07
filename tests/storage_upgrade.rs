@@ -10,7 +10,7 @@ use anyhow::Result;
 use humidity_monitor::Store;
 use rusqlite::Connection;
 use std::path::Path;
-use switchbot_meter::{Address, Event, Policy};
+use switchbot_meter::{Address, Event, Policy, Reading};
 
 const ADDRESS: &str = "AA:BB:CC:DD:EE:FF";
 const POLICY: Policy = Policy {
@@ -19,6 +19,16 @@ const POLICY: Policy = Policy {
     recovery_seconds: 300,
     loss_seconds: 600,
 };
+
+fn reading() -> Reading {
+    Reading::decode(
+        ADDRESS.parse().unwrap(),
+        ADDRESS.parse().unwrap(),
+        &[b'w', 0, 99],
+        &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0, 0, 2, 0x96, 40, 0],
+    )
+    .unwrap()
+}
 
 fn open(path: &Path) -> Result<Store> {
     Store::open(path, ADDRESS.parse::<Address>().unwrap(), 9000, POLICY, 365)
@@ -93,21 +103,39 @@ fn upgrades_an_idle_meter_and_preserves_an_active_loss() -> Result<()> {
     assert!(store.latest()?.is_none());
     assert!(store.history(0, i64::MAX, 1)?.is_empty());
     let state = store.state()?;
-    assert_eq!(state.lost_since, Some(600));
+    // The import lacks the time of the loss, so the start stands in for it.
+    assert_eq!(state.lost_since, Some(0));
     assert!(!state.high);
     assert_eq!(state.received, None);
-    // The import lacks the time of the loss, so only a reading after the loss threshold ends it.
-    let reading = switchbot_meter::Reading::decode(
-        ADDRESS.parse().unwrap(),
-        ADDRESS.parse().unwrap(),
-        &[b'w', 0, 99],
-        &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0, 0, 2, 0x96, 40, 0],
-    )
-    .unwrap();
-    store.record(600, reading)?;
-    assert_eq!(store.state()?.lost_since, Some(600));
-    store.record(601, reading)?;
+    store.record(600, reading())?;
     assert_eq!(store.state()?.lost_since, None);
+    Ok(())
+}
+
+#[test]
+fn an_imported_loss_ends_at_the_first_reading_after_the_loss_threshold_grows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("readings.sqlite");
+    legacy(&path)?.execute_batch("UPDATE monitor SET lost=1;")?;
+    drop(open(&path)?);
+    let longer = Policy {
+        loss_seconds: 3600,
+        ..POLICY
+    };
+    let mut store = Store::open(
+        &path,
+        ADDRESS.parse::<Address>().unwrap(),
+        9000,
+        longer,
+        365,
+    )?;
+    store.record(1000, reading())?;
+    let mut events = Vec::new();
+    while let Some((id, event, at)) = store.pending()? {
+        store.acknowledge(id)?;
+        events.push((event, at));
+    }
+    assert_eq!(events.last(), Some(&(Event::Received, 1000)));
     Ok(())
 }
 
