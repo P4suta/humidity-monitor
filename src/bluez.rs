@@ -1,10 +1,20 @@
 use anyhow::{Result, bail, ensure};
-use futures_util::TryStreamExt;
+use futures_util::{
+    FutureExt, TryStreamExt,
+    future::{Fuse, FusedFuture},
+};
 use std::{
     collections::HashMap,
+    pin::pin,
     time::{Duration, Instant},
 };
 use switchbot_meter::{Address, Reading};
+use tokio::{
+    runtime::{Handle, RuntimeFlavor},
+    sync::watch,
+    task::JoinSet,
+    time::MissedTickBehavior,
+};
 use zbus::{
     Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Variant, fdo::DBusProxy,
     message::Type,
@@ -99,10 +109,71 @@ impl Advertisements {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    pub health: Duration,
+    pub reconnect: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            health: Duration::from_secs(15),
+            reconnect: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Scans on a runtime worker until the process stops and records the newest reading on the calling thread, so slow storage writes never delay the signal loop.
+pub async fn collect(
+    connect: impl Fn() -> zbus::connection::Builder<'static> + Send + Sync + 'static,
+    adapter: &str,
+    target: Address,
+    timing: Timing,
+    mut record: impl FnMut(i64, Reading) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread
+            && tokio::task::try_id().is_none(),
+        "collection must record on the thread that drives a multi-thread runtime"
+    );
+    let (latest, mut received) = watch::channel(None);
+    let adapter = adapter.to_owned();
+    let mut radio = JoinSet::new();
+    radio.spawn(async move {
+        loop {
+            let result = async {
+                let bus = connect().build().await?;
+                scan(&bus, &adapter, Some(target), timing.health, |_, reading| {
+                    latest.send_replace(Some((crate::unix_now()?, reading)));
+                    Ok(())
+                })
+                .await
+            }
+            .await;
+            if let Err(error) = result {
+                eprintln!("Bluetooth collection interrupted: {error:#}");
+            }
+            tokio::time::sleep(timing.reconnect).await;
+        }
+    });
+    while received.changed().await.is_ok() {
+        let Some((now, reading)) = *received.borrow_and_update() else {
+            continue;
+        };
+        if let Err(error) = record(now, reading) {
+            eprintln!("Recording interrupted: {error:#}");
+        }
+    }
+    radio.join_next().await.transpose()?;
+    bail!("Bluetooth collection stopped")
+}
+
 pub async fn scan(
     connection: &Connection,
     adapter: &str,
     target: Option<Address>,
+    health: Duration,
     mut received: impl FnMut(Address, Reading) -> Result<()>,
 ) -> Result<()> {
     ensure!(crate::valid_adapter(adapter), "invalid adapter name");
@@ -131,14 +202,22 @@ pub async fn scan(
     proxy.start_discovery().await?;
     let mut ads = Advertisements::new(adapter, target);
     let started = Instant::now();
-    let mut health = tokio::time::interval(Duration::from_secs(15));
+    let mut health = tokio::time::interval(health);
+    health.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut check = pin!(Fuse::terminated());
     loop {
         let message = tokio::select! {
-            result=signals.try_next()=>result?.ok_or_else(||anyhow::anyhow!("BlueZ signal stream closed"))?,
-            _=health.tick()=>{
-                ensure!(proxy.discovering().await?, "BlueZ discovery stopped");
+            biased;
+            discovering=&mut check=>{
+                ensure!(discovering?, "BlueZ discovery stopped");
                 continue;
             }
+            _=health.tick()=>{
+                ensure!(check.is_terminated(), "BlueZ did not answer the health check");
+                check.set(proxy.discovering().fuse());
+                continue;
+            }
+            result=signals.try_next()=>result?.ok_or_else(||anyhow::anyhow!("BlueZ signal stream closed"))?,
         };
         let header = message.header();
         let body = message.body();

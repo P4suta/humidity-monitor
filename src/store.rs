@@ -1,7 +1,9 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
-use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
+use redb::{
+    Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction,
+};
 use switchbot_meter::{Address, AlertState, Event, Policy, Reading};
 
 mod files;
@@ -17,6 +19,14 @@ pub struct Sample {
     pub tenths_c: i16,
     pub humidity: u8,
     pub battery: u8,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Commit {
+    Skip,
+    /// Refreshes only the latest reception, which survives a crash once the next durable commit or a clean close stores it.
+    Visible,
+    Durable,
 }
 
 #[derive(Clone)]
@@ -72,14 +82,17 @@ impl Store {
     }
 
     fn advance(&self, now: i64, reading: Option<Reading>) -> Result<()> {
-        let tx = self.db.begin_write()?;
-        if self.stage(&tx, now, reading)? {
-            tx.commit()?;
+        let mut tx = self.db.begin_write()?;
+        match self.stage(&tx, now, reading)? {
+            Commit::Skip => return Ok(()),
+            Commit::Visible => tx.set_durability(Durability::None)?,
+            Commit::Durable => (),
         }
+        tx.commit()?;
         Ok(())
     }
 
-    fn stage(&self, tx: &WriteTransaction, now: i64, reading: Option<Reading>) -> Result<bool> {
+    fn stage(&self, tx: &WriteTransaction, now: i64, reading: Option<Reading>) -> Result<Commit> {
         let mut states = tx.open_table(STATE)?;
         let mut latest = tx.open_table(LATEST)?;
         let mut checkpoint = Checkpoint::load(
@@ -93,7 +106,7 @@ impl Store {
                 .received
                 .unwrap_or(checkpoint.state.started)
         {
-            return Ok(false);
+            return Ok(Commit::Skip);
         }
         let previous = checkpoint.fields();
         let events = checkpoint
@@ -114,10 +127,12 @@ impl Store {
             states.insert((), checkpoint.fields())?;
         }
         let mut samples = tx.open_table(SAMPLES)?;
+        let mut sampled = false;
         if let Some(value) = reading {
             let sample = (now, value.tenths_c(), value.humidity(), value.battery());
             if let redb::Entry::Vacant(entry) = samples.entry(now / 60)? {
                 entry.insert(sample)?;
+                sampled = true;
             }
             latest.insert((), sample)?;
         }
@@ -126,7 +141,13 @@ impl Store {
         if expired {
             samples.retain_in(..=cutoff / 60, |_, sample| sample.0 >= cutoff)?;
         }
-        Ok(state_changed || reading.is_some() || expired)
+        Ok(
+            match (state_changed || sampled || expired, reading.is_some()) {
+                (true, _) => Commit::Durable,
+                (false, true) => Commit::Visible,
+                (false, false) => Commit::Skip,
+            },
+        )
     }
 
     pub(crate) fn snapshot(&self) -> Result<Snapshot> {

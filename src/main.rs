@@ -40,7 +40,7 @@ async fn main() -> Result<()> {
                 .context("open system bus")?;
             let mut seen = HashSet::new();
             tokio::select! {
-                result=bluez::scan(&bus,&adapter,None,|address,reading|{
+                result=bluez::scan(&bus,&adapter,None,bluez::Timing::default().health,|address,reading|{
                     if seen.insert(address){println!("{address}  {:.1} °C  {}% RH  {}% battery",f64::from(reading.tenths_c())/10.0,reading.humidity(),reading.battery());}
                     Ok(())
                 })=>result,
@@ -96,20 +96,14 @@ async fn serve(config: Config) -> Result<()> {
 }
 
 async fn collect(config: &Config, db: &Database) -> Result<()> {
-    loop {
-        let result = async {
-            let bus = zbus::Connection::system().await?;
-            bluez::scan(&bus, &config.adapter, Some(config.address), |_, reading| {
-                lock(db)?.record(unix_now()?, reading)
-            })
-            .await
-        }
-        .await;
-        if let Err(error) = result {
-            eprintln!("Bluetooth collection interrupted: {error:#}");
-        }
-        sleep(Duration::from_secs(5)).await;
-    }
+    bluez::collect(
+        zbus::connection::Builder::system,
+        &config.adapter,
+        config.address,
+        bluez::Timing::default(),
+        |now, reading| lock(db)?.record(now, reading),
+    )
+    .await
 }
 
 async fn timers(db: &Database) -> Result<()> {

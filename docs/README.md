@@ -53,6 +53,8 @@ Automatic refresh pauses while the table is open.
 
 The receiver checks the model, address and data fields before advancing the reception time.
 It uses every valid reading for notifications and stores the first reading in each UTC minute for history.
+While storage is slow, it keeps receiving and stores the newest reading once storage responds.
+After a power loss, the last reception can fall back to the first reading of its minute.
 A full missing minute interrupts confirmation of high humidity or its recovery.
 Recovery from reception loss requires a valid reading.
 
