@@ -1,16 +1,15 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use humidity_monitor::{Config, Publisher, Store, bluez, dashboard, unix_now, valid_adapter};
+use humidity_monitor::{
+    Config, Publisher, Store, bluez, dashboard, timers, unix_now, valid_adapter,
+};
 use std::{
     collections::HashSet,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    net::TcpListener,
-    time::{MissedTickBehavior, interval, sleep},
-};
+use tokio::{net::TcpListener, time::sleep};
 
 #[derive(Parser)]
 #[command(version, about = "Read SwitchBot outdoor meters using BlueZ")]
@@ -85,37 +84,29 @@ async fn serve(config: Config) -> Result<()> {
         .await
         .context("bind HTTP listener")?;
     let app = dashboard(reader, config.clone());
+    // One reading per second is about three times the fastest rate observed from one meter.
+    let backlog = bluez::Backlog::new(usize::try_from(config.policy.loss_seconds)?.try_into()?);
     tokio::select! {
         result=axum::serve(listener,app).into_future()=>Ok(result?),
-        result=collect(&config,&writer)=>result,
-        result=timers(&writer)=>result,
+        result=collect(&config,&writer,backlog.clone())=>result,
+        result=timers(&writer,&backlog,Duration::from_secs(1))=>result,
         result=deliver(&writer,publisher)=>result,
         _=terminate.recv()=>Ok(()),
         result=tokio::signal::ctrl_c()=>Ok(result?),
     }
 }
 
-async fn collect(config: &Config, db: &Database) -> Result<()> {
+async fn collect(config: &Config, db: &Database, backlog: bluez::Backlog) -> Result<()> {
     bluez::collect(
         zbus::connection::Builder::system,
         &config.adapter,
         config.address,
         bluez::Timing::default(),
-        // One reading per second is about three times the fastest rate observed from one meter.
-        usize::try_from(config.policy.loss_seconds)?.try_into()?,
+        backlog,
         |now, reading| lock(db)?.record(now, reading),
         |count| eprintln!("Dropped {count} readings while storage stalled"),
     )
     .await
-}
-
-async fn timers(db: &Database) -> Result<()> {
-    let mut clock = interval(Duration::from_secs(1));
-    clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
-        clock.tick().await;
-        lock(db)?.tick(unix_now()?)?;
-    }
 }
 
 async fn deliver(db: &Database, publisher: Option<Publisher>) -> Result<()> {

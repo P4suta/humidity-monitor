@@ -1,12 +1,16 @@
 use anyhow::{Context, Result, ensure};
-use humidity_monitor::bluez::{self, Timing};
+use humidity_monitor::{
+    Store,
+    bluez::{self, Backlog, Timing},
+    timers, unix_now,
+};
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader},
     num::NonZeroUsize,
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         mpsc,
     },
@@ -279,12 +283,100 @@ impl Collector {
                 .build()?;
             runtime.block_on(async {
                 tokio::select! {
-                    result = bluez::collect(connect, "hci0", target(), TIMING, backlog, record, dropped) => result,
+                    result = bluez::collect(connect, "hci0", target(), TIMING, Backlog::new(backlog), record, dropped) => result,
                     _ = stopped => Ok(()),
                 }
             })
         });
         Self { _stop: stop }
+    }
+}
+
+/// Two seconds leave a whole second between the last queued reading and a real loss, since readings carry whole seconds.
+const LOSS: i64 = 2;
+const TICK: Duration = Duration::from_millis(50);
+
+/// Runs collection and loss timers on one thread as the receiver's `serve` does, with a store whose first write stalls.
+struct Receiver {
+    store: Store,
+    stalled: StalledStore,
+    _dir: tempfile::TempDir,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Receiver {
+    fn start(bluez: &BlueZ) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let policy = Policy {
+            high_above: 90,
+            high_seconds: 1,
+            recovery_seconds: 1,
+            loss_seconds: LOSS,
+        };
+        let store = Store::open(
+            &dir.path().join("meter.redb"),
+            target(),
+            unix_now()?,
+            policy,
+            365,
+        )?;
+        let (stalled, mut stall) = StalledStore::new();
+        let writer = Arc::new(Mutex::new(store.clone()));
+        let connect = bluez.connect();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()?;
+            let backlog = Backlog::new(BACKLOG);
+            let recorder = writer.clone();
+            let record = move |now, reading| {
+                stall(now, reading)?;
+                recorder.lock().unwrap().record(now, reading)
+            };
+            runtime.block_on(async {
+                tokio::select! {
+                    result = bluez::collect(connect, "hci0", target(), TIMING, backlog.clone(), record, |_| ()) => result,
+                    result = timers(&writer, &backlog, TICK) => result,
+                    _ = stopped => Ok(()),
+                }
+            })
+        });
+        Ok(Self {
+            store,
+            stalled,
+            _dir: dir,
+            _stop: stop,
+        })
+    }
+
+    /// Stalls the first write past the loss threshold while later readings wait, and returns the stamp of the last one.
+    async fn outlast_the_loss_threshold(&mut self, bluez: &BlueZ) -> Result<i64> {
+        self.stalled.stall_on(bluez, 40).await?;
+        // Readings arrive every half second for longer than the threshold, so the meter never falls silent.
+        for humidity in 41..=45 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            bluez.reading(humidity).await?;
+        }
+        drained(bluez, "while the store stalled").await?;
+        self.stalled.release.send(())?;
+        let mut last = 0;
+        for humidity in 40..=45 {
+            let (at, recorded) = self.stalled.next_stamped().await?;
+            assert_eq!(recorded, humidity);
+            last = at;
+        }
+        Ok(last)
+    }
+
+    fn events(&mut self) -> Result<Vec<(Event, i64)>> {
+        let mut events = Vec::new();
+        while let Some((id, event, at)) = self.store.pending()? {
+            events.push((event, at));
+            self.store.acknowledge(id)?;
+        }
+        Ok(events)
     }
 }
 
@@ -298,7 +390,7 @@ fn collection_refuses_to_record_on_a_thread_that_runs_the_scan() -> Result<()> {
                 "hci0",
                 target(),
                 TIMING,
-                BACKLOG,
+                Backlog::new(BACKLOG),
                 |_, _| Ok(()),
                 |_| (),
             ),
@@ -541,7 +633,7 @@ async fn a_draining_queue_lets_shutdown_run_between_two_records() -> Result<()> 
             tokio::select! {
                 biased;
                 _ = requested => Ok(log.send(None)?),
-                result = bluez::collect(connect, "hci0", target(), TIMING, BACKLOG, record, |_| ()) => result,
+                result = bluez::collect(connect, "hci0", target(), TIMING, Backlog::new(BACKLOG), record, |_| ()) => result,
             }
         })
     });
@@ -559,6 +651,44 @@ async fn a_draining_queue_lets_shutdown_run_between_two_records() -> Result<()> 
         entries.push(entry);
     }
     assert_eq!(entries, [Some(40), Some(41), None]);
+    Ok(())
+}
+
+/// The newest reading decides a loss, so a tick between queued writes must not judge from an older recorded one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_between_queued_writes_declares_no_loss_that_the_queue_disproves() -> Result<()> {
+    let bluez = BlueZ::start().await?;
+    let mut receiver = Receiver::start(&bluez)?;
+    receiver.outlast_the_loss_threshold(&bluez).await?;
+    // Ticks after the last write stay within a second of its reading, short of a real loss.
+    tokio::time::sleep(TICK * 4).await;
+    assert_eq!(receiver.events()?, []);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silence_after_the_queue_drains_declares_a_loss_at_the_next_tick() -> Result<()> {
+    let bluez = BlueZ::start().await?;
+    let mut receiver = Receiver::start(&bluez)?;
+    let last = receiver.outlast_the_loss_threshold(&bluez).await?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut events = receiver.events()?;
+    while events.is_empty() {
+        ensure!(
+            Instant::now() < deadline,
+            "no loss was declared after the queue drained"
+        );
+        tokio::time::sleep(TICK).await;
+        events = receiver.events()?;
+    }
+    let [(Event::Lost, at)] = events[..] else {
+        panic!("expected one loss after the reading at {last}, got {events:?}");
+    };
+    // A tick in the first second of the silence declares it, unless the thread misses that whole second.
+    assert!(
+        (last + LOSS..=last + LOSS + 1).contains(&at),
+        "the loss at {at} does not follow the reading at {last} by {LOSS} seconds"
+    );
     Ok(())
 }
 

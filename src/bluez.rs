@@ -129,14 +129,35 @@ impl Default for Timing {
     }
 }
 
+/// Bounds the readings that wait for storage and counts them, so loss checks can wait until storage has seen them.
+#[derive(Clone, Debug)]
+pub struct Backlog {
+    capacity: NonZeroUsize,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl Backlog {
+    pub fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            capacity,
+            waiting: Arc::default(),
+        }
+    }
+
+    /// Reports whether storage has finished with every queued reading.
+    pub fn is_drained(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed) == 0
+    }
+}
+
 /// Scans on a runtime worker until the process stops and records each reading in arrival order on the calling thread, so slow storage writes never delay the signal loop.
-/// While `backlog` readings wait, it drops newer ones and reports their count through `dropped` once the queue empties.
+/// While the backlog is full, it drops newer readings and reports their count through `dropped` once the queue empties.
 pub async fn collect(
     connect: impl Fn() -> zbus::connection::Builder<'static> + Send + Sync + 'static,
     adapter: &str,
     target: Address,
     timing: Timing,
-    backlog: NonZeroUsize,
+    backlog: Backlog,
     mut record: impl FnMut(i64, Reading) -> Result<()>,
     mut dropped: impl FnMut(usize),
 ) -> Result<()> {
@@ -145,21 +166,28 @@ pub async fn collect(
             && tokio::task::try_id().is_none(),
         "collection must record on the thread that drives a multi-thread runtime"
     );
-    let (queue, mut received) = mpsc::channel(backlog.get());
+    let (queue, mut received) = mpsc::channel(backlog.capacity.get());
     let overflow = Arc::new(AtomicUsize::new(0));
     let adapter = adapter.to_owned();
     let mut radio = JoinSet::new();
     radio.spawn({
         let overflow = overflow.clone();
+        let waiting = backlog.waiting.clone();
         async move {
             loop {
                 let result = async {
                     let bus = connect().build().await?;
                     scan(&bus, &adapter, Some(target), timing.health, |_, reading| {
-                        if let Err(TrySendError::Full(_)) =
-                            queue.try_send((crate::unix_now()?, reading))
-                        {
-                            overflow.fetch_add(1, Ordering::Relaxed);
+                        let now = crate::unix_now()?;
+                        match queue.try_reserve() {
+                            Ok(slot) => {
+                                waiting.fetch_add(1, Ordering::Relaxed);
+                                slot.send((now, reading));
+                            }
+                            Err(TrySendError::Full(())) => {
+                                overflow.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(TrySendError::Closed(())) => (),
                         }
                         Ok(())
                     })
@@ -177,6 +205,7 @@ pub async fn collect(
         if let Err(error) = record(now, reading) {
             eprintln!("Recording interrupted: {error:#}");
         }
+        backlog.waiting.fetch_sub(1, Ordering::Relaxed);
         if received.is_empty() {
             match overflow.swap(0, Ordering::Relaxed) {
                 0 => (),
