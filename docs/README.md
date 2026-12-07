@@ -53,8 +53,12 @@ Automatic refresh pauses while the table is open.
 
 The receiver checks the model, address and data fields before advancing the reception time.
 It uses every valid reading for notifications and stores the first reading in each UTC minute for history.
+While storage is slow, it keeps receiving and queues up to one reading per second of the loss threshold.
+It drops readings beyond that limit and logs how many it dropped.
+Loss checks wait until storage empties the queue and then judge silence from the newest reading.
+After a power loss, the last reception can fall back to the first reading of its minute.
 A full missing minute interrupts confirmation of high humidity or its recovery.
-Recovery from reception loss requires a valid reading.
+Recovery from reception loss requires a valid reading from the second the receiver declared the loss or later.
 
 ## Upgrade and restore history
 

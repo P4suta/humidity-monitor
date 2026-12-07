@@ -1,10 +1,25 @@
 use anyhow::{Result, bail, ensure};
-use futures_util::TryStreamExt;
+use futures_util::{
+    FutureExt, TryStreamExt,
+    future::{Fuse, FusedFuture},
+};
 use std::{
     collections::HashMap,
+    num::NonZeroUsize,
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use switchbot_meter::{Address, Reading};
+use tokio::{
+    runtime::{Handle, RuntimeFlavor},
+    sync::mpsc::{self, error::TrySendError},
+    task::JoinSet,
+    time::MissedTickBehavior,
+};
 use zbus::{
     Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Variant, fdo::DBusProxy,
     message::Type,
@@ -99,10 +114,116 @@ impl Advertisements {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    pub health: Duration,
+    pub reconnect: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            health: Duration::from_secs(15),
+            reconnect: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Bounds the readings that wait for storage and counts them, so loss checks can wait until storage has seen them.
+#[derive(Clone, Debug)]
+pub struct Backlog {
+    capacity: NonZeroUsize,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl Backlog {
+    pub fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            capacity,
+            waiting: Arc::default(),
+        }
+    }
+
+    /// Reports whether storage has finished with every queued reading.
+    pub fn is_drained(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed) == 0
+    }
+}
+
+/// Scans on a runtime worker until the process stops and records each reading in arrival order on the calling thread, so slow storage writes never delay the signal loop.
+/// While the backlog is full, it drops newer readings and reports their count through `dropped` once the queue empties.
+pub async fn collect(
+    connect: impl Fn() -> zbus::connection::Builder<'static> + Send + Sync + 'static,
+    adapter: &str,
+    target: Address,
+    timing: Timing,
+    backlog: Backlog,
+    mut record: impl FnMut(i64, Reading) -> Result<()>,
+    mut dropped: impl FnMut(usize),
+) -> Result<()> {
+    ensure!(
+        Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread
+            && tokio::task::try_id().is_none(),
+        "collection must record on the thread that drives a multi-thread runtime"
+    );
+    let (queue, mut received) = mpsc::channel(backlog.capacity.get());
+    let overflow = Arc::new(AtomicUsize::new(0));
+    let adapter = adapter.to_owned();
+    let mut radio = JoinSet::new();
+    radio.spawn({
+        let overflow = overflow.clone();
+        let waiting = backlog.waiting.clone();
+        async move {
+            loop {
+                let result = async {
+                    let bus = connect().build().await?;
+                    scan(&bus, &adapter, Some(target), timing.health, |_, reading| {
+                        let now = crate::unix_now()?;
+                        match queue.try_reserve() {
+                            Ok(slot) => {
+                                waiting.fetch_add(1, Ordering::Relaxed);
+                                slot.send((now, reading));
+                            }
+                            Err(TrySendError::Full(())) => {
+                                overflow.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(TrySendError::Closed(())) => (),
+                        }
+                        Ok(())
+                    })
+                    .await
+                }
+                .await;
+                if let Err(error) = result {
+                    eprintln!("Bluetooth collection interrupted: {error:#}");
+                }
+                tokio::time::sleep(timing.reconnect).await;
+            }
+        }
+    });
+    while let Some((now, reading)) = received.recv().await {
+        if let Err(error) = record(now, reading) {
+            eprintln!("Recording interrupted: {error:#}");
+        }
+        backlog.waiting.fetch_sub(1, Ordering::Relaxed);
+        if received.is_empty() {
+            match overflow.swap(0, Ordering::Relaxed) {
+                0 => (),
+                count => dropped(count),
+            }
+        }
+        // Timers, delivery and shutdown share this thread, so each write gives them a turn.
+        tokio::task::yield_now().await;
+    }
+    radio.join_next().await.transpose()?;
+    bail!("Bluetooth collection stopped")
+}
+
 pub async fn scan(
     connection: &Connection,
     adapter: &str,
     target: Option<Address>,
+    health: Duration,
     mut received: impl FnMut(Address, Reading) -> Result<()>,
 ) -> Result<()> {
     ensure!(crate::valid_adapter(adapter), "invalid adapter name");
@@ -115,7 +236,7 @@ pub async fn scan(
         .sender(owner.as_str())
         .build()?;
     let mut signals =
-        MessageStream::for_match_rule(rule, connection, std::num::NonZeroUsize::new(256)).await?;
+        MessageStream::for_match_rule(rule, connection, NonZeroUsize::new(256)).await?;
     let path = format!("/org/bluez/{adapter}");
     let proxy = AdapterProxy::builder(connection)
         .destination(owner.as_str())
@@ -131,14 +252,22 @@ pub async fn scan(
     proxy.start_discovery().await?;
     let mut ads = Advertisements::new(adapter, target);
     let started = Instant::now();
-    let mut health = tokio::time::interval(Duration::from_secs(15));
+    let mut health = tokio::time::interval(health);
+    health.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut check = pin!(Fuse::terminated());
     loop {
         let message = tokio::select! {
-            result=signals.try_next()=>result?.ok_or_else(||anyhow::anyhow!("BlueZ signal stream closed"))?,
-            _=health.tick()=>{
-                ensure!(proxy.discovering().await?, "BlueZ discovery stopped");
+            biased;
+            discovering=&mut check=>{
+                ensure!(discovering?, "BlueZ discovery stopped");
                 continue;
             }
+            _=health.tick()=>{
+                ensure!(check.is_terminated(), "BlueZ did not answer the health check");
+                check.set(proxy.discovering().fuse());
+                continue;
+            }
+            result=signals.try_next()=>result?.ok_or_else(||anyhow::anyhow!("BlueZ signal stream closed"))?,
         };
         let header = message.header();
         let body = message.body();

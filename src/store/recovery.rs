@@ -6,7 +6,7 @@ use std::{
     io::{self, BufRead, Write},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -40,7 +40,7 @@ fn stopped_writer() -> Result<()> {
     let mut store = open(Path::new(&path))?;
     let tx = store.db.begin_write()?;
     if env::var("METER_CRASH_TEST_POINT")? == "staged" {
-        ensure!(store.stage(&tx, 602, Some(reading(56)))?);
+        ensure!(store.stage(&tx, 602, Some(reading(56)))? == Commit::Durable);
         wait_for_kill()?;
     } else {
         drop(tx);
@@ -134,7 +134,7 @@ fn idle_retention_ticks_write_only_when_a_sample_actually_expires() -> Result<()
     let boundary = received + 365 * 86400;
     {
         let tx = store.db.begin_write()?;
-        assert!(!store.stage(&tx, boundary, None)?);
+        assert_eq!(store.stage(&tx, boundary, None)?, Commit::Skip);
     }
     assert_eq!(store.history(received, received + 1, 1)?.len(), 1);
     store.tick(i64::MAX)?;
@@ -213,6 +213,72 @@ impl StorageBackend for FaultyFile {
         self.check(Failure::Full)?;
         self.file.write(offset, data)
     }
+}
+
+#[derive(Debug)]
+struct CountedSyncs {
+    file: FileBackend,
+    syncs: Arc<AtomicUsize>,
+}
+impl StorageBackend for CountedSyncs {
+    fn len(&self) -> std::result::Result<u64, BackendError> {
+        self.file.len()
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::result::Result<(), BackendError> {
+        self.file.read(offset, out)
+    }
+    fn set_len(&self, len: u64) -> std::result::Result<(), BackendError> {
+        self.file.set_len(len)
+    }
+    fn sync_data(&self) -> std::result::Result<(), BackendError> {
+        self.syncs.fetch_add(1, Ordering::SeqCst);
+        self.file.sync_data()
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> std::result::Result<(), BackendError> {
+        self.file.write(offset, data)
+    }
+}
+
+#[test]
+fn only_minute_samples_and_state_changes_wait_for_durable_storage() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("meter.redb");
+    open(&path)?.record(1, reading(45))?;
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let file = fs::File::options().read(true).write(true).open(&path)?;
+    let db = Database::builder().create_with_backend(CountedSyncs {
+        file: FileBackend::new(file),
+        syncs: syncs.clone(),
+    })?;
+    let mut store = Store {
+        db: Arc::new(db),
+        policy: POLICY,
+        retention: 365 * 86400,
+        notifications: true,
+    };
+    let dashboard = store.clone();
+    let mut durable = Vec::new();
+    for (at, humidity) in [
+        (600, 40),
+        (610, 41),
+        (630, 42),
+        (650, 43),
+        (655, 56),
+        (659, 57),
+    ] {
+        syncs.store(0, Ordering::SeqCst);
+        store.record(at, reading(humidity))?;
+        durable.push(syncs.load(Ordering::SeqCst) > 0);
+        let latest = dashboard.latest()?.unwrap();
+        assert_eq!((latest.received, latest.humidity), (at, humidity));
+    }
+    // A new minute sample and the start of high-humidity confirmation.
+    assert_eq!(durable, [true, false, false, false, true, false]);
+    drop((store, dashboard));
+    let reopened = open(&path)?;
+    assert_eq!(reopened.latest()?.unwrap().received, 659);
+    assert_eq!(reopened.state()?.pending_since, Some(655));
+    Ok(())
 }
 
 #[test]
