@@ -30,7 +30,7 @@ clap = { version = "4", features = ["derive"] }
 switchbot-meter = { path = "crates/switchbot-meter" }
 futures-util = "0.3"
 maud = "0.27"
-reqwest = { version = "0.12", default-features = false, features = [
+reqwest = { version = "0.13", default-features = false, features = [
   "rustls-tls",
   "json",
 ] }
