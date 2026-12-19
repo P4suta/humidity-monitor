@@ -29,13 +29,13 @@ jiff = { version = "0.2", default-features = false, features = [
 clap = { version = "4", features = ["derive"] }
 switchbot-meter = { path = "crates/switchbot-meter" }
 futures-util = "0.3"
-maud = "0.27"
-reqwest = { version = "0.12", default-features = false, features = [
+maud = "0.28"
+reqwest = { version = "0.13", default-features = false, features = [
   "rustls-tls",
   "json",
 ] }
 redb = "5.0.0"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 toml = "1"
